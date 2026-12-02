@@ -54,6 +54,26 @@ _FETCH_USER_SELF_JS = """async () => {
 		return null;
 	}
 }"""
+
+_REFRESH_AUTH_JS = """async () => {
+	try {
+		const response = await fetch('/api/user/auth/refresh', {method: 'POST', credentials: 'include', cache: 'no-store'});
+		if (!response.ok) return null;
+		const payload = await response.json();
+		const data = payload && typeof payload === 'object' && payload.data && typeof payload.data === 'object'
+			? payload.data
+			: payload;
+		if (!data || typeof data !== 'object') return null;
+		const user = data.user && typeof data.user === 'object' ? data.user : null;
+		return {
+			id: user && user.id != null ? user.id : null,
+			username: user && user.username ? user.username : '',
+			access_token: typeof data.access_token === 'string' ? data.access_token : null,
+		};
+	} catch (e) {
+		return null;
+	}
+}"""
 CONSOLE_PATH = '/console'
 DASHBOARD_PATH = '/dashboard'
 DEFAULT_SCREENSHOT_DIR = 'checkin_screenshots'
@@ -153,6 +173,7 @@ _OPEN_EMAIL_FORM_JS = """() => {
 class BrowserLoginResult:
 	cookies: dict[str, str]
 	api_user: str | None = None
+	access_token: str | None = None
 
 
 @dataclass(frozen=True)
@@ -476,6 +497,20 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 						print(f'[INFO] Login verified via direct {USER_SELF_API_SUFFIX} fetch')
 			except Exception:  # nosec B110
 				pass
+
+		try:
+			auth_bundle = await page.evaluate(_REFRESH_AUTH_JS)
+		except Exception:  # nosec B110
+			auth_bundle = None
+		if auth_bundle and auth_bundle.get('access_token'):
+			if captured_profile is None and auth_bundle.get('id') is not None:
+				captured_profile = {
+					'id': auth_bundle['id'],
+					'username': auth_bundle.get('username', ''),
+				}
+				print('[INFO] Login verified via /api/user/auth/refresh')
+			if captured_profile is not None:
+				captured_profile['access_token'] = auth_bundle['access_token']
 	finally:
 		page.remove_listener('response', on_response)
 
