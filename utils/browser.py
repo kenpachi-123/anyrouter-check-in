@@ -45,6 +45,15 @@ SUBMIT_SELECTORS = (
 )
 SESSION_COOKIE_NAME = 'session'
 USER_SELF_API_SUFFIX = '/api/user/self'
+_FETCH_USER_SELF_JS = """async () => {
+	try {
+		const response = await fetch('/api/user/self', {credentials: 'include', cache: 'no-store'});
+		if (!response.ok) return null;
+		return await response.json();
+	} catch (e) {
+		return null;
+	}
+}"""
 CONSOLE_PATH = '/console'
 DASHBOARD_PATH = '/dashboard'
 DEFAULT_SCREENSHOT_DIR = 'checkin_screenshots'
@@ -456,6 +465,16 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 			try:
 				await asyncio.wait_for(verified.wait(), timeout=verify_timeout / 1000)
 			except TimeoutError:
+				pass
+
+		if captured_profile is None:
+			try:
+				payload = await page.evaluate(_FETCH_USER_SELF_JS)
+				if payload:
+					captured_profile = _extract_user_profile(payload)
+					if captured_profile:
+						print(f'[INFO] Login verified via direct {USER_SELF_API_SUFFIX} fetch')
+			except Exception:  # nosec B110
 				pass
 	finally:
 		page.remove_listener('response', on_response)
