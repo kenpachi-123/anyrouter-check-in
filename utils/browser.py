@@ -46,6 +46,7 @@ SUBMIT_SELECTORS = (
 SESSION_COOKIE_NAME = 'session'
 USER_SELF_API_SUFFIX = '/api/user/self'
 CONSOLE_PATH = '/console'
+DASHBOARD_PATH = '/dashboard'
 DEFAULT_SCREENSHOT_DIR = 'checkin_screenshots'
 DEFAULT_TIMEOUT_MS = 60_000
 _pending_notify_screenshots: list[Path] = []
@@ -394,9 +395,9 @@ async def _parse_user_self_response(response) -> dict | None:
 
 
 async def is_logged_in(page: Page) -> bool:
-	"""快速判断：是否在 /console，或仍停留在登录页。"""
+	"""快速判断：是否在控制台/仪表盘，或仍停留在登录页。"""
 	url = page.url.lower()
-	if CONSOLE_PATH in url:
+	if CONSOLE_PATH in url or DASHBOARD_PATH in url:
 		return True
 	if '/login' in url or '/signin' in url or '/sign-in' in url:
 		return False
