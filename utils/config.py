@@ -100,13 +100,13 @@ class AppConfig:
 				name='agentrouter',
 				domain='https://agentrouter.org',
 				login_path='/login',
-				sign_in_path=None,  # 无需签到接口，查询用户信息时自动完成签到
+				sign_in_path=None,
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc'],
 				use_proxy=True,
-				persist_profile=True,
+				persist_profile=False,
 				fallback_domain='https://ps.air-outer.com',
 			),
 		}
@@ -158,6 +158,8 @@ class AccountConfig:
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	github_session: str | None = None
+	linuxdo_session: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -172,7 +174,12 @@ class AccountConfig:
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			github_session=data.get('github_session'),
+			linuxdo_session=data.get('linuxdo_session'),
 		)
+
+	def has_oauth_session(self) -> bool:
+		return self.provider == 'agentrouter' and bool(self.github_session or self.linuxdo_session)
 
 	def has_login_credentials(self) -> bool:
 		"""是否配置了邮箱密码登录"""
@@ -208,7 +215,10 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if 'api_user' not in account_dict:
+			has_oauth = account_dict.get('provider') == 'agentrouter' and (
+				account_dict.get('github_session') or account_dict.get('linuxdo_session')
+			)
+			if 'api_user' not in account_dict and not has_oauth:
 				has_login = account_dict.get('email') and account_dict.get('password')
 				if not has_login:
 					print(
@@ -219,8 +229,8 @@ def load_accounts_config() -> list[AccountConfig] | None:
 			has_cookies = 'cookies' in account_dict and account_dict['cookies']
 			has_login = account_dict.get('email') and account_dict.get('password')
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			if not has_cookies and not has_login and not has_oauth:
+				print(f'ERROR: Account {i + 1} must have cookies, email+password, or an AgentRouter OAuth session')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

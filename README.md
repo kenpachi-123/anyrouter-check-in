@@ -85,6 +85,19 @@
 - `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
+- `github_session` / `linuxdo_session` (AgentRouter OAuth 账号)：第三方登录会话，用于重新授权登录；GitHub 填 `user_session`，LinuxDo 填 Connect 站点的 `_forum_session`。请像密码一样只保存在 GitHub Secrets 中。
+
+AgentRouter 的奖励由重新登录触发，读取 `/api/user/self` 不代表完成签到。邮箱密码方式每次使用新浏览器会话，避免缓存登录态跳过登录。仅提供平台 `cookies` 时只能查询余额，会明确报告签到未验证。
+
+第三方登录的 AgentRouter 账号可配置为：
+
+```json
+[{"name":"AgentRouter","provider":"agentrouter","github_session":"你的 GitHub user_session"}]
+```
+
+LinuxDo 账号将 `github_session` 换成 `linuxdo_session`。需先手动完成该第三方应用的首次授权；会话过期或要求交互时脚本会报错，不会把授权页当作成功。`api_user` 与平台 `cookies` 可省略；若提供有效的平台 cookies 与 api_user，还可对比 OAuth 登录前后的额度。
+
+签到成功要求登录响应中明确返回布尔值 `checked_in: true`，或同一账号登录前后未舍入的「剩余额度 + 已用额度」增加。缺少证据时标记未验证（也可能当天已经领取），不会声称再次到账。邮箱密码登录暂不采集登录前余额，因此以登录响应标记验证，不把登录后查询值当成登录前额度。任何账号失败或未验证，Actions 都会返回失败状态。
 
 **默认值说明**：
 
@@ -172,10 +185,8 @@
   {
     "name": "AgentRouter 备用",
     "provider": "agentrouter",
-    "cookies": {
-      "session": "xyz789session"
-    },
-    "api_user": "user456"
+    "email": "agentrouter@example.com",
+    "password": "your-password"
   }
 ]
 ```
@@ -262,7 +273,8 @@
   - `sign_in_path: "/api/user/sign_in"`
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
-  - `sign_in_path: null`（查询用户信息时自动签到）
+  - `sign_in_path: null`（重新登录触发奖励，查询用户信息仅用于验证）
+  - 邮箱密码登录强制使用临时浏览器会话，不复用已登录 Profile
   - `use_proxy: true`
 
 **重要提示**：

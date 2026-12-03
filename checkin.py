@@ -10,6 +10,7 @@ import os
 import sys
 from dataclasses import replace
 from datetime import datetime
+from urllib.parse import urlsplit
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -20,6 +21,7 @@ import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
+from utils.agentrouter import login_checked_in, oauth_login, verify_agentrouter_reward
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -154,7 +156,7 @@ async def login_with_credentials(
 	settings = load_browser_login_settings(
 		account_name,
 		provider_name,
-		persist_profile=provider_config.persist_profile,
+		persist_profile=provider_config.persist_profile and provider_name != 'agentrouter',
 	)
 	timeout_ms = settings.wait_timeout_ms
 
@@ -176,6 +178,7 @@ async def login_with_credentials(
 		return None
 
 	page = None
+	checked_in = False
 	try:
 		page = await context.new_page()
 		await prepare_browser_page(page)
@@ -187,18 +190,41 @@ async def login_with_credentials(
 			account_name=account_name,
 		)
 
-		if not await is_logged_in(page):
+		if provider_name == 'agentrouter' or not await is_logged_in(page):
 			if await has_session_cookie(page):
 				print(f'[WARN] {account_name}: Stale session cookie on login page, forcing email login')
 			await save_login_screenshot(page, provider_name, account_name, 'before-email-login')
-			await login_with_email_form(
-				page,
-				email,
-				password,
-				timeout_ms,
-				provider=provider_name,
-				account_name=account_name,
-			)
+			if provider_name == 'agentrouter':
+				async with page.expect_response(
+					lambda response: (
+						urlsplit(response.url).path == '/api/user/login'
+						and urlsplit(response.url).netloc == urlsplit(provider_config.domain).netloc
+						and response.request.method == 'POST'
+					),
+					timeout=timeout_ms,
+				) as login_response:
+					await login_with_email_form(
+						page,
+						email,
+						password,
+						timeout_ms,
+						provider=provider_name,
+						account_name=account_name,
+					)
+				response = await login_response.value
+				payload = await response.json()
+				if response.status != 200 or payload.get('success') is not True:
+					raise RuntimeError('AgentRouter email/password login was not accepted')
+				checked_in = login_checked_in(payload)
+			else:
+				await login_with_email_form(
+					page,
+					email,
+					password,
+					timeout_ms,
+					provider=provider_name,
+					account_name=account_name,
+				)
 		else:
 			print(f'[INFO] {account_name}: Browser profile already logged in')
 
@@ -226,7 +252,12 @@ async def login_with_credentials(
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
 		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, access_token=access_token)
+		return BrowserLoginResult(
+			cookies=all_cookies,
+			api_user=api_user,
+			access_token=access_token,
+			checked_in=checked_in,
+		)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
@@ -249,6 +280,8 @@ def get_user_info(client, headers, user_info_url: str):
 				used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
 				return {
 					'success': True,
+					'id': user_data.get('id'),
+					'total_quota_raw': user_data.get('quota', 0) + user_data.get('used_quota', 0),
 					'quota': quota,
 					'used_quota': used_quota,
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
@@ -330,6 +363,9 @@ def format_check_in_notification(detail: dict) -> str:
 
 	has_reward = detail['check_in_reward'] != 0
 	has_usage = detail['usage_increase'] != 0
+	if not detail.get('success', False):
+		lines.append('  签到失败或奖励未验证')
+		return '\n'.join(lines)
 
 	if has_reward or has_usage:
 		lines.append('  ━━━━━━━━━━━━━━━━━━━━')
@@ -369,6 +405,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	all_cookies = None
 	resolved_api_user: str | None = None
 	resolved_access_token: str | None = None
+	checked_in = False
 	auth_method = None
 	if account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
@@ -404,10 +441,14 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
 			resolved_access_token = login_result.access_token
+			checked_in = login_result.checked_in
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
 			return False, None, None
+	elif account.has_oauth_session():
+		all_cookies = parse_cookies(account.cookies) or {}
+		auth_method = 'OAuth re-login'
 	else:
 		user_cookies = parse_cookies(account.cookies)
 		if not user_cookies:
@@ -416,12 +457,13 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, effective_provider, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if not all_cookies and not account.has_oauth_session():
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
 
-	return run_check_in_requests(
+	result = await asyncio.to_thread(
+		run_check_in_requests,
 		all_cookies,
 		account,
 		account_name,
@@ -429,7 +471,23 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		api_user_override=resolved_api_user,
 		access_token=resolved_access_token,
 		use_proxy=effective_provider.use_proxy,
+		checked_in=checked_in,
 	)
+	if not result[0] and result[2] is None and account.has_oauth_session() and effective_provider.fallback_domain:
+		fallback_provider = replace(
+			effective_provider,
+			domain=effective_provider.fallback_domain,
+		)
+		print(f'[WARN] {account_name}: OAuth re-login retry on fallback domain')
+		return await asyncio.to_thread(
+			run_check_in_requests,
+			{},
+			account,
+			account_name,
+			fallback_provider,
+			use_proxy=fallback_provider.use_proxy,
+		)
+	return result
 
 
 def run_check_in_requests(
@@ -441,6 +499,7 @@ def run_check_in_requests(
 	api_user_override: str | None = None,
 	access_token: str | None = None,
 	use_proxy: bool = False,
+	checked_in: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
@@ -462,13 +521,15 @@ def run_check_in_requests(
 				'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
 				'Accept': 'application/json, text/plain, */*',
 				'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-				'Accept-Encoding': 'gzip, deflate, br, zstd',
 				'Referer': provider_config.domain,
 				'Origin': provider_config.domain,
 				'Connection': 'keep-alive',
 				'Sec-Fetch-Dest': 'empty',
 				'Sec-Fetch-Mode': 'cors',
 				'Sec-Fetch-Site': 'same-origin',
+				'Sec-Ch-Ua': '"Chromium";v="138", "Google Chrome";v="138", "Not.A/Brand";v="24"',
+				'Sec-Ch-Ua-Mobile': '?0',
+				'Sec-Ch-Ua-Platform': '"Linux"',
 			}
 
 			api_user = api_user_override or account.api_user
@@ -478,11 +539,41 @@ def run_check_in_requests(
 				headers['Authorization'] = f'Bearer {access_token}'
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-			user_info_before = get_user_info(client, headers, user_info_url)
+			user_info_before = (
+				None
+				if provider_config.name == 'agentrouter' and account.has_login_credentials()
+				else get_user_info(client, headers, user_info_url)
+			)
 			if user_info_before and user_info_before.get('success'):
 				print(user_info_before['display'])
 			elif user_info_before:
 				print(user_info_before.get('error', 'Unknown error'))
+
+			if provider_config.name == 'agentrouter':
+				if account.has_oauth_session() and not account.has_login_credentials():
+					payload = oauth_login(client, account, provider_config, headers, proxy=proxy_url)
+					checked_in = login_checked_in(payload)
+					user_data = payload.get('data') or {}
+					if user_data.get('id') is not None:
+						headers[provider_config.api_user_key] = str(user_data['id'])
+					if user_data.get('access_token'):
+						headers['Authorization'] = f'Bearer {user_data["access_token"]}'
+				user_info_after = get_user_info(client, headers, user_info_url)
+				if not account.has_login_credentials() and not account.has_oauth_session():
+					print(
+						f'[FAILED] {account_name}: Session cookies only read balance; configure email+password, '
+						'github_session, or linuxdo_session to trigger AgentRouter rewards'
+					)
+					return False, user_info_before, user_info_after
+				success = verify_agentrouter_reward(user_info_before, user_info_after, checked_in=checked_in)
+				if success:
+					print(f'[SUCCESS] {account_name}: AgentRouter check-in reward verified')
+				else:
+					print(
+						f'[FAILED] {account_name}: Login completed but reward is unverified; '
+						'no checked_in=true or observed quota increase (possibly already checked in today)'
+					)
+				return success, user_info_before, user_info_after
 
 			if provider_config.needs_manual_check_in():
 				success = execute_check_in(client, account_name, provider_config, headers)
@@ -664,7 +755,7 @@ async def main():
 	else:
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
 
-	sys.exit(0 if success_count > 0 else 1)
+	sys.exit(0 if success_count == total_count else 1)
 
 
 def run_main():
